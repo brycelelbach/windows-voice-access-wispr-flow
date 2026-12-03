@@ -262,9 +262,23 @@ internal static class ShortcutRecovery
         }
     }
 
-    private static void OnAttached(int pid)
+    private static void OnAttached(int pid, ShortcutTraceLog trace)
     {
         Note("Connected to Voice Access PID " + pid);
+        try
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(VoiceKey))
+            {
+                if (key == null) trace.Record(pid, "profile.unavailable");
+                else
+                {
+                    bool begin = Enabled(key, "begin"), end = Enabled(key, "end");
+                    trace.Record(pid, "profile.checked begin=" + (begin ? "enabled" : "inactive")
+                        + " end=" + (end ? "enabled" : "inactive"));
+                }
+            }
+        }
+        catch (Exception) { trace.Record(pid, "profile.unavailable"); }
         if (!testing || Interlocked.CompareExchange(ref testStarted, 1, 0) != 0) return;
         try
         {
@@ -275,6 +289,24 @@ internal static class ShortcutRecovery
         }
         catch (Exception ex) { Note("Self-test error: " + ex.GetType().Name); }
         finally { stopping = true; TestDone.Set(); }
+    }
+
+    private static string WindowsBuild()
+    {
+        try
+        {
+            using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+            {
+                int build;
+                if (key != null && Int32.TryParse(key.GetValue("CurrentBuildNumber") as string, out build)
+                    && key.GetValue("UBR") is int)
+                    return build + "." + (int)key.GetValue("UBR");
+            }
+        }
+        catch (System.Security.SecurityException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (IOException) { }
+        return "unknown";
     }
 
     private static int Main(string[] args)
@@ -289,17 +321,23 @@ internal static class ShortcutRecovery
             try
             {
                 RestoreInterrupted();
-                var listener = new Thread(delegate() {
-                    try { RejectionMonitor.Run(delegate(string direction, int pid) { if (!testing) Repair(direction, pid); }, OnAttached, delegate { return stopping; }, NativeEvent); }
-                    catch (Exception e) { Note("Listener stopped: " + e.GetType().Name); }
-                });
-                listener.IsBackground = testing;
-                listener.Start();
-                if (!testing) { listener.Join(); return 1; }
-                TestDone.Wait(45000);
-                stopping = true;
-                listener.Join(2500);
-                return testPassed ? 0 : 1;
+                using (var trace = new ShortcutTraceLog(State))
+                {
+                    trace.Record(0, "helper.start build=" + typeof(ShortcutRecovery).Module.ModuleVersionId
+                        + " windows=" + WindowsBuild() + (testing ? " mode=self-test" : " mode=normal"));
+                    var listener = new Thread(delegate() {
+                        try { RejectionMonitor.Run(delegate(string direction, int pid) { if (!testing) Repair(direction, pid); },
+                            delegate(int pid) { OnAttached(pid, trace); }, delegate { return stopping; }, NativeEvent, trace.Record); }
+                        catch (Exception e) { trace.Record(0, "channel.listener-error"); Note("Listener stopped: " + e.GetType().Name); }
+                    });
+                    listener.IsBackground = testing;
+                    listener.Start();
+                    if (!testing) { listener.Join(); return 1; }
+                    TestDone.Wait(45000);
+                    stopping = true;
+                    listener.Join(2500);
+                    return testPassed ? 0 : 1;
+                }
             }
             catch (Exception e) { Note("Startup could not finish: " + e.GetType().Name); return 1; }
             finally { single.ReleaseMutex(); }

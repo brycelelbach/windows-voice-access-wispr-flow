@@ -1,10 +1,11 @@
 [CmdletBinding()]
 param(
-    [string] $OutputDirectory = (Join-Path $PSScriptRoot 'out'),
+    [string] $OutputDirectory,
     [switch] $Development,
     [switch] $Recovery
 )
 $ErrorActionPreference = 'Stop'
+if (!$OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot 'out' }
 $name = if ($Recovery) { 'VoiceShortcutRecovery.exe' } else { 'VoiceModeMemory.exe' }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
@@ -18,7 +19,7 @@ $versionSource = Join-Path $temporary 'AssemblyVersion.cs'
 try {
     if ($Recovery) {
         $sourceDirectory = Join-Path $PSScriptRoot 'src\recovery'
-        $sources = 'ShortcutRecovery.cs', 'RejectionMonitor.cs', 'MicrophoneIdentity.cs' |
+        $sources = 'ShortcutRecovery.cs', 'RejectionMonitor.cs', 'MicrophoneIdentity.cs', 'ShortcutTrace.cs', 'ShortcutTraceLog.cs' |
             ForEach-Object { Join-Path $sourceDirectory $_ }
         $references = @('/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll')
     } else {
@@ -39,7 +40,8 @@ try {
         # Framework csc assigns the COFF timestamp and a fresh MVID on every invocation.
         $pe = [BitConverter]::ToInt32($bytes, 0x3c)
         if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { throw 'Invalid PE signature.' }
-        $mvid = [Reflection.Assembly]::Load($bytes).ManifestModule.ModuleVersionId.ToByteArray()
+        $generatedId = [Reflection.Assembly]::Load($bytes).ManifestModule.ModuleVersionId
+        $mvid = $generatedId.ToByteArray()
         $offset = -1
         for ($i = 0; $i -le $bytes.Length - $mvid.Length; $i++) {
             if ($bytes[$i] -ne $mvid[0]) { continue }
@@ -52,6 +54,14 @@ try {
         }
         if ($offset -eq -1) { throw 'Module ID not found.' }
         ([guid]$artifact.moduleVersionId).ToByteArray().CopyTo($bytes, $offset)
+        # Framework csc also embeds the MVID in the metadata name of its string-switch table.
+        $prefix = '<PrivateImplementationDetails>'
+        $generatedName = $prefix + $generatedId.ToString('B').ToUpperInvariant() + [char]0
+        $nameOffset = [Text.Encoding]::ASCII.GetString($bytes).IndexOf($generatedName, [StringComparison]::Ordinal)
+        if ($nameOffset -ge 0) {
+            $canonical = ([guid]$artifact.moduleVersionId).ToString('B').ToUpperInvariant()
+            [Text.Encoding]::ASCII.GetBytes($canonical).CopyTo($bytes, $nameOffset + $prefix.Length)
+        }
         [BitConverter]::GetBytes([uint32]$artifact.peTimestamp).CopyTo($bytes, $pe + 8)
         [IO.File]::WriteAllBytes($staged, $bytes)
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $staged).Hash

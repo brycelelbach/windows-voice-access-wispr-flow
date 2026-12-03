@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -44,10 +45,13 @@ internal static class DebugChannelTests
         using (var data = new EventWaitHandle(false, EventResetMode.AutoReset, Name("DBWIN_DATA_READY")))
         {
             int stoppingChecks = 0;
+            string wait = null;
             // Permit one acquisition attempt, then stop on its first retry.
             RejectionMonitor.Run((s, p) => { throw new Exception("Unexpected rejection"); },
-                p => { throw new Exception("Unexpected attachment"); }, () => ++stoppingChecks > 1);
+                p => { throw new Exception("Unexpected attachment"); }, () => ++stoppingChecks > 1,
+                null, (p, s) => { wait = s; });
             Check(!ready.WaitOne(0) && !data.WaitOne(0), "Acquisition changed another reader's events");
+            Check(wait == "channel.unavailable", "Missing capture-gap record for an occupied channel");
         }
     }
 
@@ -98,6 +102,8 @@ internal static class DebugChannelTests
 
     private static void Protocol()
     {
+        var directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "private-trace");
+        using (var log = new ShortcutTraceLog(directory))
         using (var stop = new ManualResetEventSlim())
         using (var attached = new ManualResetEventSlim())
         using (var rejections = new BlockingCollection<string>())
@@ -116,7 +122,7 @@ internal static class DebugChannelTests
                         (status, pid) => {
                             diagnosticThread = Thread.CurrentThread.ManagedThreadId;
                             diagnostics.Add(pid == FixturePid ? status : "foreign");
-                        });
+                        }, log.Record);
                 }
                 catch (Exception e) { failure = e; }
             });
@@ -138,7 +144,8 @@ internal static class DebugChannelTests
                     Check(attached.Wait(TimeoutMs) && attachedPid == FixturePid, "Wrong toolbar attachment");
                     Check(diagnosticThread == worker.ManagedThreadId, "Status callback left the reader thread");
 
-                    pipe.Send(FixturePid, Lookup(Begin));
+                    pipe.Send(0, "[VA][73][SpeechRecognizer::OfflineIntentRecognition::GetProbableIntents][125] " + Lookup(End));
+                    pipe.Send(FixturePid, "[VA][72][SpeechRecognizer::OfflineIntentRecognition::GetProbableIntents][125] " + Lookup(Begin));
                     pipe.Send(FixturePid, Ignored);
                     Receive("begin rejection", rejections, "begin");
                     pipe.Send(FixturePid, IgnoredText);
@@ -148,6 +155,8 @@ internal static class DebugChannelTests
                     pipe.Send(FixturePid, Lookup(End));
                     pipe.Send(FixturePid, IgnoredText);
                     Receive("end rejection", rejections, "end");
+                    pipe.Send(FixturePid, "[VA][72][SpeechRecognizer::OfflineIntentRecognition::GetProbableIntents][125] "
+                        + Lookup("private-fixture-text end dictation"));
                     pipe.Send(FixturePid, "Restart Listen execution result: 0 and errorReason:1");
                     Receive("restart result", diagnostics, "restart-result:0:1");
                 }
@@ -160,6 +169,11 @@ internal static class DebugChannelTests
             if (failure != null) throw new Exception("Reader failed", failure);
             Check(rejections.Count == 0 && diagnostics.Count == 0, "Unexpected extra callbacks");
         }
+        var records = File.ReadAllText(Path.Combine(directory, "shortcut-trace.log"));
+        Check(records.Contains("channel.attached") && records.Contains("channel.first-frame"), "Missing connection or first data");
+        Check(records.Contains("matcher.intent-ready") && records.Contains("matcher.rejected-begin"), "Missing per-PID matcher decisions");
+        Check(records.Contains("tid=72") && records.Contains("exact-begin") && !records.Contains("tid=73"), "Framed trace lost PID isolation");
+        Check(!records.Contains("private-fixture-text"), "Unexpected query content in the on-disk log");
     }
 
     public static void Main()

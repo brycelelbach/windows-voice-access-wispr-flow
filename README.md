@@ -48,7 +48,11 @@ This can happen mid-recording because Voice Access stays in command mode to hear
 
 If you hear the helper’s **Windows chime**, repeat the shortcut once. The chime confirms that Windows reloaded its command recognizer on the selected microphone. For a shortcut lookup failure, `VoiceShortcutRecovery.exe` checks that the shortcut is enabled, verifies that two spellings of the microphone ID resolve to the same active device, and switches between them. It restores the original ID and waits for Windows to confirm the reload. Both forms of detection depend on Voice Access diagnostic messages that can change between Windows builds.
 
-The helper writes connection and recovery status to `%LOCALAPPDATA%\Voice Access Shortcut Recovery\recovery.log`. Diagnostic text is processed in memory. Windows allows one reader of the session’s DBWIN diagnostic channel at a time. The helper waits when another diagnostic tool already owns it.
+The helper writes connection and recovery status to `%LOCALAPPDATA%\Voice Access Shortcut Recovery\recovery.log`. The same directory contains `shortcut-trace.log` and, after rotation, `shortcut-trace.previous.log`. Together they retain up to 4 MiB across Voice Access and helper restarts. The trace stores UTC timestamps, the Voice Access process ID and predefined event categories. Audio, dictated text, arbitrary keys and file paths are excluded.
+
+For a missed shortcut, locate the attempt by time. The trace distinguishes a standalone phrase from one joined to other speech. Follow the intent lookup, command controller, keyboard dispatch and final feedback in order. A keypress preview can appear before any key is sent. Compare a failed attempt with an adjacent working shortcut. A first-frame record and minute-by-minute frame counts show whether Windows was supplying diagnostics. The log also marks a busy diagnostic channel or records lost to queue overflow. A gap limits what can be concluded about that interval.
+
+For a shortcut that reached the Flow hotkey, compare the UTC event time with the session start and audio duration in Flow’s local History. Those fields can corroborate a recording and its approximate end. They cannot identify which input stopped it.
 
 To update an existing installation, rerun `.\install.ps1` from the current source. The installer updates the recovery helper in place. If it reports `ConfigChanged = False`, your existing shortcuts are already loaded and you can keep using the running Voice Access session.
 
