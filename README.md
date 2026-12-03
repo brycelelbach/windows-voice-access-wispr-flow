@@ -42,11 +42,15 @@ The helper keeps the reading in memory. It registers two global hotkeys and take
 
 ## When Voice Access hears the phrase but rejects the command
 
-If Voice Access displays “begin dictation” or “end dictation” and rejects it, **wait for the Windows chime, then repeat the phrase once**. The chime means Windows has reloaded its command recognizer on the selected microphone. Voice Access stays open, and repeating the phrase runs the usual shortcut.
+If Voice Access heard the right phrase and Flow stayed in its previous recording state, **say “hide numbers,” pause, then say “begin dictation” or “end dictation” by itself**. “Hide numbers” is a built-in Voice Access command. On Windows build 26300.9974, recognizing a built-in command clears a state that can block both shortcuts after Voice Access shows command suggestions. The helper displays this instruction when it detects that Windows matched a shortcut and skipped its first action. [Microsoft’s voice command list](https://support.microsoft.com/en-us/accessibility/windows/voice-access/voice-access-command-list)
 
-`VoiceShortcutRecovery.exe` watches the local Voice Access diagnostic stream for a rejected shortcut or repeated reports that command lookup is unavailable. It checks that the shortcut is enabled, verifies that two spellings of the selected microphone ID resolve to the same active device, and briefly switches between those spellings to reload the recognizer. It restores the original ID and checks Windows’ completion result before playing the chime. This recovery was tested on Windows 11 build 26300.9974 and depends on Voice Access diagnostic messages that can change between Windows builds.
+This can happen mid-recording because Voice Access stays in command mode to hear the stop phrase. It may interpret ordinary prose as a command and show suggestions when it cannot fill in the command’s arguments. On the affected build, Windows can then identify a custom shortcut, display “Pressing,” and return to the old suggestions before it sends the first keypress. A built-in command clears that state so the original shortcut can run its full sequence, including mode restoration.
+
+If you hear the helper’s **Windows chime**, repeat the shortcut once. The chime confirms that Windows reloaded its command recognizer on the selected microphone. For a shortcut lookup failure, `VoiceShortcutRecovery.exe` checks that the shortcut is enabled, verifies that two spellings of the microphone ID resolve to the same active device, and switches between them. It restores the original ID and waits for Windows to confirm the reload. Both forms of detection depend on Voice Access diagnostic messages that can change between Windows builds.
 
 The helper writes connection and recovery status to `%LOCALAPPDATA%\Voice Access Shortcut Recovery\recovery.log`. Diagnostic text is processed in memory. Windows allows one reader of the session’s DBWIN diagnostic channel at a time. The helper waits when another diagnostic tool already owns it.
+
+To update an existing installation, rerun `.\install.ps1` from the current source. The installer updates the recovery helper in place. If it reports `ConfigChanged = False`, your existing shortcuts are already loaded and you can keep using the running Voice Access session.
 
 ## Installation and removal
 

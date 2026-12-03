@@ -39,8 +39,35 @@ internal sealed class RejectionMonitor
     private string routedIntent;
     private bool requireNotFound;
     private long deadline;
+    private enum FirstAction { None, Routed, Started, DefaultResult, Ended }
+    private FirstAction firstAction;
+    private string actionDirection;
+    private string actionThread;
+    private long actionDeadline;
+    // A secondary parser trace describes the same utterance as its primary lookup.
+    private bool ignoreSecondary;
+    private static readonly Regex NativeFrame = new Regex(
+        @"\G\[VA\]\[([0-9]{1,10})\]\[([^\]\r\n]{1,300})\]\[[0-9]{1,10}\]\s*",
+        RegexOptions.CultureInvariant);
+    private const string SuggestionNotice = "Notification event raised with text = Did not catch that! "
+        + "Here are some suggestions for you to try again. with activityId = ";
 
     internal void Reset()
+    {
+        ClearRejection();
+        ClearAction();
+        ignoreSecondary = false;
+    }
+
+    private void ClearAction()
+    {
+        firstAction = FirstAction.None;
+        actionDirection = null;
+        actionThread = null;
+        actionDeadline = 0;
+    }
+
+    private void ClearRejection()
     {
         pending = null;
         expectedCustomIntent = false;
@@ -51,7 +78,7 @@ internal sealed class RejectionMonitor
 
     private void Remember(Match match, long now)
     {
-        Reset();
+        ClearRejection();
         if (!match.Success) return;
         pending = match.Groups[1].Value.StartsWith("begin", StringComparison.OrdinalIgnoreCase)
             ? "begin" : "end";
@@ -78,7 +105,7 @@ internal sealed class RejectionMonitor
     private string Rejected()
     {
         string result = pending;
-        Reset();
+        ClearRejection();
         return result;
     }
 
@@ -93,7 +120,8 @@ internal sealed class RejectionMonitor
     internal string Observe(string message, long now, bool reportStatus, out string diagnostic)
     {
         diagnostic = null;
-        if (now > deadline) Reset();
+        if (now > deadline) ClearRejection();
+        if (firstAction != FirstAction.None && (!reportStatus || now > actionDeadline)) ClearAction();
         string lookup = LookupMarker;
         int at = message.IndexOf(lookup, StringComparison.Ordinal);
         if (at < 0)
@@ -104,12 +132,15 @@ internal sealed class RejectionMonitor
         if (at >= 0)
         {
             Remember(Lookup.Match(message.Substring(at + lookup.Length)), now);
+            if (reportStatus) ObserveRoute(message, lookup, at, now);
             if (reportStatus && expectedCustomIntent) diagnostic = pending == "begin" ? "routed-begin" : "routed-end";
             return null;
         }
         at = message.IndexOf(FinalMarker, StringComparison.Ordinal);
         if (at >= 0)
         {
+            ClearAction();
+            ignoreSecondary = false;
             Remember(LiteralFinal.Match(message.Substring(at + FinalMarker.Length)), now);
             return null;
         }
@@ -124,6 +155,11 @@ internal sealed class RejectionMonitor
                 return null;
             }
         }
+        if (firstAction != FirstAction.None)
+        {
+            diagnostic = ObserveAction(message);
+            if (diagnostic != null) { ClearRejection(); return null; }
+        }
         if (pending == null) return null;
         at = message.IndexOf(FeedbackMarker, StringComparison.Ordinal);
         if (at >= 0)
@@ -136,7 +172,7 @@ internal sealed class RejectionMonitor
                     || feedback.StartsWith("Did not catch that!", StringComparison.OrdinalIgnoreCase)
                     || feedback.StartsWith("Couldn't quite catch that.", StringComparison.OrdinalIgnoreCase))))
                 return Rejected();
-            if (!feedback.StartsWith("Working on it", StringComparison.OrdinalIgnoreCase)) Reset();
+            if (!feedback.StartsWith("Working on it", StringComparison.OrdinalIgnoreCase)) ClearRejection();
             return null;
         }
         at = message.IndexOf("ResultCode = ", StringComparison.Ordinal);
@@ -155,7 +191,7 @@ internal sealed class RejectionMonitor
                 requireNotFound = true;
                 return null;
             }
-            Reset();
+            ClearRejection();
             return null;
         }
         // Only the exact top-level intent and None can precede an unexecuted shortcut.
@@ -171,14 +207,110 @@ internal sealed class RejectionMonitor
             string value = message.Substring(at + marker.Length).TrimStart();
             string allowed = IntentFor(pending);
             if (!StartsWithIntent(value, "None") && !StartsWithIntent(value, allowed)
-                && (routedIntent == null || !StartsWithIntent(value, routedIntent))) Reset();
+                && (routedIntent == null || !StartsWithIntent(value, routedIntent))) ClearRejection();
         }
         else if (message.IndexOf("NOMATCH:", StringComparison.Ordinal) >= 0
             || message.IndexOf("CANCELED:", StringComparison.Ordinal) >= 0
             || message.IndexOf("Intermediate Text received", StringComparison.Ordinal) >= 0
             || message.IndexOf("Recognized text is empty", StringComparison.Ordinal) >= 0
             || message.IndexOf("after uninitialization", StringComparison.Ordinal) >= 0)
-            Reset();
+            ClearRejection();
+        return null;
+    }
+
+    private static Match Frame(string message)
+    {
+        int at = message.IndexOf("[VA][", StringComparison.Ordinal);
+        return at >= 0 && at < 120 ? NativeFrame.Match(message, at) : Match.Empty;
+    }
+
+    private void ObserveRoute(string message, string lookup, int markerAt, long now)
+    {
+        bool primary = lookup == LookupMarker;
+        if (primary) ignoreSecondary = false;
+        Match frame = Frame(message);
+        string site = primary ? "SpeechRecognizer::OfflineIntentRecognition::GetProbableIntents" : "SpeechResponseParser::TryParse";
+        string prefix = primary ? "OfflineIntentRecognition::" : "";
+        if (!expectedCustomIntent || !frame.Success || frame.Groups[2].Value != site
+            || frame.Index + frame.Length + prefix.Length != markerAt
+            || String.CompareOrdinal(message, frame.Index + frame.Length, prefix, 0, prefix.Length) != 0)
+        {
+            ClearAction();
+            ignoreSecondary = true;
+            return;
+        }
+        string thread = frame.Groups[1].Value;
+        if (!primary && ignoreSecondary)
+        {
+            if (actionThread != thread || actionDirection != pending) ClearAction();
+            return;
+        }
+        actionThread = thread;
+        actionDirection = pending;
+        firstAction = FirstAction.Routed;
+        actionDeadline = now + 2000;
+        ignoreSecondary = true;
+    }
+
+    // When flexible-command suggestions are stuck, the first shortcut action logs its
+    // normal "Recognized" and a default result but skips VoiceAccessController::Execute.
+    // Its stale suggestions are announced on the UI thread after the action returns.
+    private string ObserveAction(string message)
+    {
+        if (message.IndexOf("Intermediate Text received", StringComparison.Ordinal) >= 0
+            || message.IndexOf("NOMATCH:", StringComparison.Ordinal) >= 0
+            || message.IndexOf("CANCELED:", StringComparison.Ordinal) >= 0
+            || message.IndexOf("Recognized text is empty", StringComparison.Ordinal) >= 0
+            || message.IndexOf("after uninitialization", StringComparison.Ordinal) >= 0)
+        {
+            ClearAction();
+            return null;
+        }
+        Match frame = Frame(message);
+        if (!frame.Success) return null;
+        string site = frame.Groups[2].Value;
+        if (site == "VoiceAccessController::Execute" || site == "CommandExecutor::KeyboardExecutor::ExecuteKeyboardCommand"
+            || site.EndsWith("::CommandResultObserverSingleton::NotifyAsync", StringComparison.Ordinal))
+        {
+            ClearAction();
+            return null;
+        }
+        bool execution = site == "winrt::VoiceAccess::implementation::VoiceAccessHandler::ExecuteCommand";
+        bool feedback = site == "winrt::CommandExecutor::implementation::CommandFeedbackManager::GetFeedbackText";
+        bool ui = site == "winrt::VoiceAccessUserInterface::implementation::VoiceAccessUserControl::RaiseUIANotificationEvent";
+        if (!execution && !feedback && !ui) return null;
+        int start = frame.Index + frame.Length;
+        int trailer = message.IndexOf("<\r", start, StringComparison.Ordinal);
+        string body = message.Substring(start, (trailer < 0 ? message.Length : trailer) - start).TrimEnd();
+        if (ui)
+        {
+            if (!body.StartsWith(SuggestionNotice, StringComparison.Ordinal)) return null;
+            string notice = firstAction == FirstAction.Ended ? "stalled-" + actionDirection : null;
+            ClearAction();
+            return notice;
+        }
+        if (frame.Groups[1].Value != actionThread) ClearAction();
+        else if (execution && body == "Recognized")
+        {
+            if (firstAction == FirstAction.Routed) firstAction = FirstAction.Started;
+            else ClearAction();
+        }
+        else if (feedback && body.StartsWith("ResultCode = ", StringComparison.Ordinal))
+        {
+            if (firstAction == FirstAction.Started && body == "ResultCode = 0, ResultCategory = 0, CommandResultCode = 0")
+                firstAction = FirstAction.DefaultResult;
+            else ClearAction();
+        }
+        else if (feedback && (body.StartsWith("USER DISPLAY STRING: Pressed", StringComparison.OrdinalIgnoreCase)
+            || body.StartsWith("USER DISPLAY STRING: Switched to ", StringComparison.OrdinalIgnoreCase)
+            || body.StartsWith("USER DISPLAY STRING: Sleep mode", StringComparison.OrdinalIgnoreCase)
+            || body.StartsWith("USER DISPLAY STRING: Microphone off", StringComparison.OrdinalIgnoreCase)))
+            ClearAction();
+        else if (execution && body == "End ExecuteOnRecognized")
+        {
+            if (firstAction == FirstAction.DefaultResult) firstAction = FirstAction.Ended;
+            else ClearAction();
+        }
         return null;
     }
 

@@ -130,10 +130,106 @@ internal static class MatcherTests
         Check(diagnostic == null, "diagnostics disabled");
     }
 
+    private const string LookupSite = "SpeechRecognizer::OfflineIntentRecognition::GetProbableIntents";
+    private const string ParserSite = "SpeechResponseParser::TryParse";
+    private const string ExecuteSite = "winrt::VoiceAccess::implementation::VoiceAccessHandler::ExecuteCommand";
+    private const string FeedbackSite = "winrt::CommandExecutor::implementation::CommandFeedbackManager::GetFeedbackText";
+    private const string UiSite = "winrt::VoiceAccessUserInterface::implementation::VoiceAccessUserControl::RaiseUIANotificationEvent";
+    private const string Suggestions = "Notification event raised with text = Did not catch that! "
+        + "Here are some suggestions for you to try again. with activityId = Feedback";
+
+    private static string Frame(string site, int line, string body, int thread = 1088)
+    {
+        return "[VA][" + thread + "][" + site + "][" + line + "]" + body + "<\r\n";
+    }
+
+    private static void Stall(string name, string expected, params string[] messages)
+    {
+        var matcher = new RejectionMonitor();
+        string actual = "";
+        long time = 0;
+        foreach (string message in messages)
+        {
+            time += 10;
+            if (message == "change PID") { matcher.Reset(); continue; }
+            if (message == "expire") { time += 2001; continue; }
+            string diagnostic;
+            string rejection = matcher.Observe(message, time, true, out diagnostic);
+            Check(rejection == null, name + " triggered unrelated recognizer recovery");
+            if (diagnostic != null && diagnostic.StartsWith("stalled-")) actual += diagnostic + " ";
+        }
+        Check(actual.TrimEnd() == expected, name + ": " + actual);
+    }
+
+    private static void TestStalledActions()
+    {
+        string end = Frame(LookupSite, 125, Lookup("end dictation", End));
+        string endParser = Frame(ParserSite, 42, Lookup("end dictation", End, ParserHeader));
+        string begin = Frame(LookupSite, 125, Lookup("begin dictation", Begin));
+        string pressing = Frame(FeedbackSite, 231, "USER DISPLAY STRING: Pressing");
+        string start = Frame(ExecuteSite, 1124, "Recognized");
+        string result = Frame(FeedbackSite, 246, Success);
+        string endAction = Frame(ExecuteSite, 1274, "End ExecuteOnRecognized");
+        string notice = Frame(UiSite, 3902, Suggestions, 9964);
+        string dispatch = Frame("VoiceAccessController::Execute", 80, "Controller Execute Intent: Task.CustomCommand.KeyPress");
+        string newFinal = Frame("SpeechRecognizer::OfflineIRSpeechRecognition::ParseRecognitionResponse", 2045, Final);
+        string ordinary = Frame(LookupSite, 125, Lookup("other words", "Task.Dictation.Type"));
+
+        Stall("incident sequence with asynchronous UI feedback", "stalled-end",
+            end, endParser, Frame(UiSite, 3902, "Notification event raised with text = Listening with activityId = Mic", 9964),
+            pressing, start, result, Frame(FeedbackSite, 334, "USER DISPLAY STRING: "),
+            endAction, notice, notice);
+        Stall("begin shortcut", "stalled-begin", "<12-03-2026-16:00:00>[INFO]" + begin,
+            start, result, endAction, notice);
+        Stall("parser without primary", "stalled-end", endParser, start, result, endAction, notice);
+        Stall("success followed by stale unrelated UI", "", begin, pressing, start, dispatch, result, endAction, notice);
+        Stall("actual child execution precedes late duplicate parser", "",
+            end, start, dispatch, endParser, start, result, endAction, notice);
+        Stall("true child execution even if controller event missing", "", end, pressing, start,
+            Frame("CommandExecutor::KeyboardExecutor::ExecuteKeyboardCommand", 86, "End ExecuteKeyboardCommand"),
+            result, endAction, notice);
+        Stall("observed completed keypress", "", end, start, result,
+            Frame(FeedbackSite, 334, "USER DISPLAY STRING: Pressed shortcut"), endAction, notice);
+        Stall("microphone turned off", "", end, start, result, endAction,
+            Frame(FeedbackSite, 334, "USER DISPLAY STRING: Microphone off"), notice);
+        Stall("ordinary shortcut normalized result without stale suggestions", "", end, start, result, endAction);
+        Stall("UI alone after route", "", end, notice);
+        Stall("new ordinary utterance supersedes", "", end, start, result, endAction, ordinary, notice);
+        Stall("new final supersedes", "", end, start, result, endAction, newFinal, notice);
+        Stall("new partial supersedes", "", begin, start, result, endAction,
+            "OfflineIRSpeechRecognition:: Intermediate Text received", notice);
+        Stall("next target gets its own first action", "stalled-begin", end, start, result, endAction,
+            newFinal, begin, notice, begin, start, result, endAction, notice);
+        Stall("missing start", "", end, result, endAction, notice);
+        Stall("missing default result", "", end, start, endAction, notice);
+        Stall("missing end of action", "", end, start, result, notice);
+        Stall("different failure result", "", end, start, Frame(FeedbackSite, 246, Ignored), endAction, notice);
+        Stall("second action started", "", end, start, result, endAction, start, notice);
+        Stall("competing execution thread", "", end, Frame(ExecuteSite, 1124, "Recognized", 1000),
+            start, result, endAction, notice);
+        Stall("competing parser thread", "", end, Frame(ParserSite, 42, Lookup("end dictation", End, ParserHeader), 1000),
+            start, result, endAction, notice);
+        Stall("result on a different recognition thread", "", end, start, Frame(FeedbackSite, 246, Success, 1000), endAction, notice);
+        Stall("same words from different UI source", "", end, start, result, endAction, Frame(FeedbackSite, 334, Suggestions));
+        Stall("different catch-that resource", "", end, start, result, endAction,
+            Frame(UiSite, 3902, "Notification event raised with text = Did not catch that! Say \"what can I say\""
+                + " or if dictating, ensure focus is on a text box. with activityId = Feedback", 9964));
+        Stall("wrong top intent", "", Frame(LookupSite, 125, Lookup("begin dictation", End)), start, result, endAction, notice);
+        Stall("nested words in unrelated report", "", Frame(UiSite, 3902, Lookup("begin dictation", Begin)),
+            start, result, endAction, notice);
+        Stall("unframed lookup for stall", "", Lookup("end dictation", End), start, result, endAction, notice);
+        Stall("changed process", "", end, start, result, endAction, "change PID", notice);
+        Stall("recognizer reinitialized", "", end, start, result, endAction, Ready, notice);
+        Stall("late UI", "", end, start, result, endAction, "expire", notice);
+        Stall("consecutive attempts", "stalled-end stalled-end", end, start, result, endAction, notice,
+            newFinal, end, endParser, start, result, endAction, notice);
+    }
+
     public static void Main()
     {
         TestRejections();
         TestStatus();
+        TestStalledActions();
         Check(MicrophoneIdentity.TryCaseVariant(null) == null, "no selected ID");
         Check(!MicrophoneIdentity.SameActiveCapture("fiction", "different"), "different IDs are ineligible");
         Check(!MicrophoneIdentity.SameActiveCapture("fiction\0", "FICTION\0"), "NUL in both IDs");

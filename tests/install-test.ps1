@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$ExerciseProcess)
+param([switch]$ExerciseProcess, [string]$PreviousRecoveryExecutable)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $installer = Join-Path $root 'install.ps1'
@@ -7,13 +7,68 @@ $profile = Join-Path ([IO.Path]::GetTempPath()) ("wispr-mode-test-" + [guid]::Ne
 $config = Join-Path $profile 'VoiceAccess\CustomCommands\en-US\CustomCommands.json'
 $utf8 = [Text.UTF8Encoding]::new($false)
 function Assert($Condition, [string]$Message) { if (!$Condition) { throw $Message } }
-function Assert-Fails([scriptblock]$Action, [string]$Message) {
+function Assert-Fails([scriptblock]$Action, [string]$Message, [string]$ExpectedFrame) {
     $failed = $false
-    try { $null = & $Action } catch { $failed = $true }
+    try { $null = & $Action } catch {
+        if ($ExpectedFrame -and !$_.ScriptStackTrace.Contains("at $ExpectedFrame,")) { throw }
+        $failed = $true
+    }
     Assert $failed $Message
 }
 function Read-Config { Get-Content -LiteralPath $config -Raw | ConvertFrom-Json }
 function Run-Setup { & $installer -ProfileRoot $profile -NoStart:(!$ExerciseProcess) }
+function Test-RecoveryUpgrade($Installation, $Manifest) {
+    $testInstaller = $installer
+    if ($PreviousRecoveryExecutable) {
+        $prior = (Get-Item -LiteralPath $PreviousRecoveryExecutable).FullName
+        $priorHash = (Get-FileHash -LiteralPath $prior).Hash
+        Assert ($Manifest.recovery.previousSha256 -contains $priorHash) 'Fixture is not a released prior recovery binary'
+    } else {
+        # CI needs neither a network download nor a checkout of old release history.
+        # In a disposable copy of the package, whitelist the pinned mode binary as the prior fixture.
+        $prior = $Installation.Executable
+        $priorHash = $Manifest.sha256
+        $package = Join-Path $profile 'upgrade-fixture'
+        $scripts = [IO.Directory]::CreateDirectory((Join-Path $package 'scripts')).FullName
+        Copy-Item -LiteralPath (Join-Path $root 'scripts\voice-commands.ps1') -Destination $scripts
+        Copy-Item -LiteralPath $installer, (Join-Path $root 'LICENSE'), $Installation.Executable, $Installation.RecoveryExecutable -Destination $package
+        $fixtureManifest = Get-Content -Raw -LiteralPath (Join-Path $root 'release.json') | ConvertFrom-Json
+        $fixtureManifest.recovery.previousSha256 = @($Manifest.recovery.previousSha256) + $priorHash
+        [IO.File]::WriteAllText((Join-Path $package 'release.json'), ($fixtureManifest | ConvertTo-Json -Depth 5), $utf8)
+        $testInstaller = Join-Path $package 'install.ps1'
+    }
+    Assert ($priorHash -ne $Manifest.recovery.sha256) 'An upgrade needs two distinct helper builds'
+    $installed = $Installation.RecoveryExecutable
+    $original = [IO.File]::ReadAllText($config)
+    $linkHash = (Get-FileHash -LiteralPath $Installation.RecoveryStartupShortcut).Hash
+    [IO.File]::Copy($prior, $installed, $true)
+
+    # Force a failure at the config commit, after setup has replaced the old binary.
+    $partial = Read-Config
+    $partial.CommandList = @($partial.CommandList[0])
+    $incomplete = $partial | ConvertTo-Json -Depth 15
+    [IO.File]::WriteAllText($config, $incomplete, $utf8)
+    $held = [IO.File]::Open($config, 'Open', 'Read', 'Read')
+    try {
+        Assert-Fails { & $testInstaller -ProfileRoot $profile -NoStart } 'Upgrade ignored the locked config' 'Save-CommandUpdate'
+    } finally { $held.Dispose() }
+    Assert ((Get-FileHash -LiteralPath $installed).Hash -eq $priorHash) 'Failed upgrade did not restore the prior executable'
+    Assert ([IO.File]::ReadAllText($config) -ceq $incomplete) 'Failed upgrade changed the shortcuts'
+
+    [IO.File]::WriteAllText($config, $original, $utf8)
+    $upgraded = & $testInstaller -ProfileRoot $profile -NoStart
+    Assert ((Get-FileHash -LiteralPath $installed).Hash -eq $Manifest.recovery.sha256) 'Upgrade did not install the new executable'
+    Assert (!$upgraded.ConfigChanged -and [IO.File]::ReadAllText($config) -ceq $original) 'Binary upgrade changed the shortcut IDs or actions'
+    Assert ((Get-FileHash -LiteralPath $Installation.RecoveryStartupShortcut).Hash -eq $linkHash) 'Binary upgrade changed the Startup link'
+    $leftovers = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($installed)) | Where-Object Name -like 'VoiceShortcutRecovery.exe.*')
+    Assert ($leftovers.Count -eq 0) 'Upgrade left staging files'
+
+    $otherProfile = Join-Path $profile 'uninstall-previous'
+    $other = & $testInstaller -ProfileRoot $otherProfile -NoStart
+    [IO.File]::Copy($prior, $other.RecoveryExecutable, $true)
+    $null = & $testInstaller -ProfileRoot $otherProfile -Uninstall
+    Assert (![IO.File]::Exists($other.RecoveryExecutable) -and ![IO.File]::Exists($other.RecoveryStartupShortcut)) 'Uninstall left the prior release installed'
+}
 try {
     $result = Run-Setup
     Assert $result.ConfigChanged 'Fresh profile was not configured'
@@ -56,6 +111,7 @@ try {
     $repeat = Run-Setup
     Assert (!$repeat.ConfigChanged -and [IO.File]::ReadAllText($config) -ceq $before) 'Reinstall changed existing commands'
     Assert ((Get-FileHash $result.RecoveryStartupShortcut).Hash -eq $startupBytes) 'Reinstall replaced the existing recovery link'
+    Test-RecoveryUpgrade $result $manifest
     Assert (@(Get-Process VoiceShortcutRecovery -ErrorAction SilentlyContinue | Where-Object Path -eq $result.RecoveryExecutable).Count -eq 0) 'The isolated installer started a live recovery listener'
     if ($ExerciseProcess) {
         Assert (@(Get-Process VoiceModeMemory | Where-Object Path -eq $result.Executable).Count -eq 1) 'Expected one active listener'
@@ -108,7 +164,7 @@ try {
     foreach ($path in @($result.Executable, $result.StartupShortcut, $result.RecoveryExecutable, $result.RecoveryStartupShortcut)) {
         Assert (![IO.File]::Exists($path)) "Failed installation left $path"
     }
-    'Passed install, upgrade from v0.1.0, reinstall, profile isolation, backup, merge, rollback, conflicts and uninstall.'
+    'Passed install, previous recovery upgrade and rollback, upgrade from v0.1.0, reinstall, profile isolation, backup, merge, conflicts and uninstall.'
 } finally {
     if ($ExerciseProcess -and $result) {
         Get-Process -Name VoiceModeMemory -ErrorAction SilentlyContinue | Where-Object Path -eq $result.Executable | Stop-Process
