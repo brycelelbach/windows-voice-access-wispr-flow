@@ -6,15 +6,15 @@ Say **“begin dictation”** to start a hands-free Wispr Flow recording. Say **
 
 1. On x64 Windows 11, open **Settings → Accessibility → Speech → Voice access**. Finish microphone and language setup, select **English (United States)** and confirm that **“open voice shortcuts”** opens the shortcuts page. This release configures the `en-US` profile. The spoken workflow was tested on Windows 11 25H2, build 26200. [Microsoft’s voice shortcut guide](https://support.microsoft.com/en-us/accessibility/windows/voice-access/use-voice-to-create-voice-access-shortcuts)
 2. Install Wispr Flow, sign in and allow microphone access. In Flow’s keyboard shortcut settings, set **hands-free** to **Ctrl + Windows + Space**. In a scratch text field, check that one press starts recording and a second press stops it and pastes text. [Wispr Flow hands-free setup](https://docs.wisprflow.ai/articles/6391241694-use-flow-hands-free)
-3. In a normal PowerShell window, run the commands below. The installer builds the helper with the Windows .NET Framework compiler, checks its SHA-256, starts it and registers it at sign-in for your account.
+3. In a normal PowerShell window, run the commands below. The installer builds the mode-memory and shortcut-recovery helpers with the Windows .NET Framework compiler, verifies both executables and starts them for your account. If you already use v0.1.0, running the current installer adds recovery to your existing shortcuts.
 
 ```powershell
-git clone --branch v0.1.0 https://github.com/brycelelbach/windows-voice-access-wispr-flow.git
+git clone https://github.com/brycelelbach/windows-voice-access-wispr-flow.git
 cd windows-voice-access-wispr-flow
 .\install.ps1
 ```
 
-   For installation without Git, extract the **Windows.Voice.Access.Wispr.Flow.zip** release asset, open PowerShell in the extracted folder and run `.\install.ps1`. This path verifies the bundled executable. If local script execution is restricted, inspect the scripts and run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` for that process. [Download v0.1.0](https://github.com/brycelelbach/windows-voice-access-wispr-flow/releases/tag/v0.1.0)
+   To install without Git, download the current source ZIP, extract it, open PowerShell in the folder containing `install.ps1` and run `.\install.ps1`. [Download the current source](https://github.com/brycelelbach/windows-voice-access-wispr-flow/archive/refs/heads/main.zip)
 
 4. When the installer reports `ConfigChanged = True`, restart Voice Access to load the two phrases. Use the Voice Access Settings menu to turn it off, then launch **Voice access** from Start or Accessibility settings. If the toolbar says **Sleep mode**, say **“Voice access wake up.”**
 5. In a scratch text field, say **“switch to default mode,”** then **“begin dictation.”** Wait for Flow’s recording cue, dictate a sentence and say **“end dictation.”** Check that the sentence appears and the Command mode label clears. Repeat after saying **“switch to command mode.”** This time the Command mode label should remain. Windows can briefly display **“Cannot open …Return to default.lnk”** on this branch. Your next voice command works immediately.
@@ -40,30 +40,46 @@ The helper reads a narrow strip at the right edge of the Voice Access toolbar wh
 
 The helper keeps the reading in memory. It registers two global hotkeys and takes a toolbar sample on demand. Flow handles microphone capture and transcription. The spoken phrases require Voice Access to be awake in default or command mode. After manually stopping or canceling Flow, check the recording indicator before saying either phrase, since both send the same toggle.
 
+## When Voice Access hears the phrase but rejects the command
+
+If Voice Access displays “begin dictation” or “end dictation” and rejects it, **wait for the Windows chime, then repeat the phrase once**. The chime means Windows has reloaded its command recognizer on the selected microphone. Voice Access stays open, and repeating the phrase runs the usual shortcut.
+
+`VoiceShortcutRecovery.exe` watches the local Voice Access diagnostic stream for a rejected shortcut or repeated reports that command lookup is unavailable. It checks that the shortcut is enabled, verifies that two spellings of the selected microphone ID resolve to the same active device, and briefly switches between those spellings to reload the recognizer. It restores the original ID and checks Windows’ completion result before playing the chime. This recovery was tested on Windows 11 build 26300.9974 and depends on Voice Access diagnostic messages that can change between Windows builds.
+
+The helper writes connection and recovery status to `%LOCALAPPDATA%\Voice Access Shortcut Recovery\recovery.log`. Diagnostic text is processed in memory. Windows allows one reader of the session’s DBWIN diagnostic channel at a time. The helper waits when another diagnostic tool already owns it.
+
 ## Installation and removal
 
 The installer merges two shortcuts into `%APPDATA%\VoiceAccess\CustomCommands\en-US\CustomCommands.json`. It creates this file on a fresh profile and preserves unrelated commands. It writes a timestamped backup alongside each existing file it changes and prints the backup path. A conflicting phrase or intent stops installation so you can resolve it in Voice Access. A matching installation can be rerun without duplicating commands or replacing their IDs.
 
-The executable, license and default-mode shortcut template live in `%APPDATA%\VoiceAccess\WisprModeMemory`. **Wispr Voice Access Mode Memory.lnk** in the current user’s Startup folder launches the listener at sign-in. If the helper exits immediately, check for another copy or an app using Ctrl + Alt + Shift + F9 or F10. If a Windows update changes toolbar geometry or the native shortcut format, repeat the two spoken checks above.
+The mode-memory executable, license and default-mode shortcut template live in `%APPDATA%\VoiceAccess\WisprModeMemory`. The recovery executable lives in `%LOCALAPPDATA%\Programs\Voice Access Shortcut Recovery`. **Wispr Voice Access Mode Memory.lnk** and **Voice Access Shortcut Recovery.lnk** launch the helpers at sign-in. If the mode-memory helper exits immediately, check for another copy or an app using Ctrl + Alt + Shift + F9 or F10. If a Windows update changes toolbar geometry or the native shortcut format, repeat the two spoken checks above.
 
-To remove the helper, login item and matching voice shortcuts, run the following from the checkout or extracted ZIP, then restart Voice Access. Flow snippets are managed separately in Flow.
+To remove both helpers, their login items and the matching voice shortcuts, run the following from the checkout or extracted ZIP, then restart Voice Access. Flow snippets are managed separately in Flow.
 
 ```powershell
 .\install.ps1 -Uninstall
 ```
 
-## Reproduce the executable and test setup
+## Reproduce the executables and test setup
 
 ```powershell
-$app = .\build.ps1
-Get-FileHash -Algorithm SHA256 -LiteralPath $app.FullName
+.\build.ps1
+.\build.ps1 -Recovery
 .\tests\install-test.ps1
+.\tests\recovery-test.ps1
 py -3 tests/snippets-test.py
 ```
 
-To check the installed version, open the properties of `VoiceModeMemory.exe` and look under **Details → Product version**. For this release it reads `0.1.0`. The release build uses the Windows Framework64 C# compiler (release compiler version `4.8.9221.0`), restores the recorded PE timestamp and module ID, then checks the SHA-256. Use `.\build.ps1 -Development` for a modified source tree. [Release hash and build metadata](release.json)
+The mode-memory executable retains its v0.1.0 product version. The build uses the Windows Framework64 C# compiler, restores each executable’s recorded PE timestamp and module ID, then checks its SHA-256. Use `-Development` for modified sources. Run `.\package.ps1` to create a ZIP with both verified executables and the installer. [Build hashes and metadata](release.json)
 
 The installer tests use a temporary profile. On a Windows test machine with the two hotkeys available, `.\tests\install-test.ps1 -ExerciseProcess` also starts the listener and verifies that reinstall keeps a single instance. GitHub Actions runs this check on Windows. Use the spoken checks under setup to verify the microphone, Flow and toolbar on the target PC.
+
+For a live recovery check on a test PC, use `.\install.ps1 -NoStart` on a fresh installation, load the shortcuts in Voice Access and leave it listening. The following command simulates one rejected “begin dictation,” exercises the real recognizer reload and returns exit code 0 when Windows confirms recovery. Run `.\install.ps1` afterward to start the helpers normally.
+
+```powershell
+$recovery = Join-Path $env:LOCALAPPDATA 'Programs\Voice Access Shortcut Recovery\VoiceShortcutRecovery.exe'
+(Start-Process -FilePath $recovery -ArgumentList '--verify-once' -Wait -PassThru).ExitCode
+```
 
 ## License
 
