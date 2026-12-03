@@ -2,5 +2,10 @@
   "version": "0.1.0",
   "sha256": "f68b4005233d674d1cb86ec1b5c7fbeed003bb1fec7eda3819c93c23641a4f87",
   "peTimestamp": 1795537737,
-  "moduleVersionId": "d35e0401-26a6-46d3-be19-ebd3ea59127b"
+  "moduleVersionId": "d35e0401-26a6-46d3-be19-ebd3ea59127b",
+  "recovery": {
+    "sha256": "bc1964635965301719cc809e4ccd4363c757e95bd68a5dfada84b026ebdf943e",
+    "peTimestamp": 1796331769,
+    "moduleVersionId": "f25456bc-54d1-4a24-a2f3-5a12900e3b3b"
+  }
 }

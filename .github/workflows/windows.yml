@@ -7,10 +7,11 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Reproduce release executable and exercise setup
+      - name: Reproduce both executables and test setup and recovery
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\build.ps1
+          .\package.ps1
           .\tests\install-test.ps1 -ExerciseProcess
+          .\tests\recovery-test.ps1
           python tests/snippets-test.py
