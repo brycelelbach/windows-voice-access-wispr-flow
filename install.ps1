@@ -34,6 +34,7 @@ $created = [Collections.Generic.List[string]]::new()
 $started = @{}
 $stopped = [Collections.Generic.List[string]]::new()
 $removed = [ordered]@{}
+$recoveryBackup = $null
 
 function Assert-FileHash([string]$File, [string]$Hash) {
     if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Hash) { throw "Unexpected file at $File (SHA-256 mismatch)." }
@@ -86,9 +87,10 @@ function Start-Helper([string]$Target) {
 }
 function Stop-Helper([string]$Target) {
     foreach ($process in @(Get-HelperProcess $Target)) {
-        if (!$process.HasExited) { $process.Kill() }
-        if (!$process.WaitForExit(5000)) { throw "$Target is still running. Retry uninstall." }
+        if ($process.HasExited) { continue }
+        $process.Kill()
         if (!$stopped.Contains($Target)) { $stopped.Add($Target) }
+        if (!$process.WaitForExit(5000)) { throw "$Target is still running. Retry setup." }
     }
 }
 function Restore-InterruptedRecovery {
@@ -125,17 +127,24 @@ try {
     $update = Get-CommandUpdate $configPath $folder $Uninstall.IsPresent
     $licenseHash = (Get-FileHash -LiteralPath $sourceLicense).Hash
     if ([IO.File]::Exists($exe)) { Assert-FileHash $exe $release.sha256 }
-    if ([IO.File]::Exists($recoveryExe)) { Assert-FileHash $recoveryExe $release.recovery.sha256 }
+    $installedRecoveryHash = $null
+    if ([IO.File]::Exists($recoveryExe)) {
+        $installedRecoveryHash = (Get-FileHash -LiteralPath $recoveryExe -Algorithm SHA256).Hash
+        if ($installedRecoveryHash -ne $release.recovery.sha256 -and
+            $release.recovery.previousSha256 -notcontains $installedRecoveryHash) {
+            throw "Unexpected file at $recoveryExe (SHA-256 mismatch)."
+        }
+    }
     if ([IO.File]::Exists($license)) { Assert-FileHash $license $licenseHash }
     [void](Test-ExpectedLink $template $exe 'action')
     [void](Test-ExpectedLink $login $exe '')
     [void](Test-ExpectedLink $recoveryLogin $recoveryExe '')
 
     if ($Uninstall) {
+        [void](Test-ExpectedLink $returnLink $exe 'action')
         if (!$ProfileRoot) { Stop-Helper $recoveryExe }
         Restore-InterruptedRecovery
         Stop-Helper $exe
-        [void](Test-ExpectedLink $returnLink $exe 'action')
         foreach ($path in @($login, $recoveryLogin, $template, $returnLink, $recoveryExe, $exe, $license)) {
             if (![IO.File]::Exists($path)) { continue }
             $stage = "$path.$([guid]::NewGuid()).uninstall"
@@ -160,16 +169,33 @@ try {
         [void][IO.Directory]::CreateDirectory($recoveryFolder)
         [void][IO.Directory]::CreateDirectory($startup)
         Add-File $source $exe $release.sha256
-        Add-File $recoverySource $recoveryExe $release.recovery.sha256
         Add-File $sourceLicense $license $licenseHash
         Add-Link $template $exe 'action'
         Add-Link $login $exe ''
         Add-Link $recoveryLogin $recoveryExe ''
+        if ($installedRecoveryHash -and $installedRecoveryHash -ne $release.recovery.sha256) {
+            $staged = "$recoveryExe.$([guid]::NewGuid()).tmp"
+            $recoveryBackup = "$recoveryExe.$([guid]::NewGuid()).previous"
+            try {
+                [IO.File]::Copy($recoverySource, $staged)
+                Assert-FileHash $staged $release.recovery.sha256
+                Assert-FileHash $recoveryExe $installedRecoveryHash
+                if (!$ProfileRoot) { Stop-Helper $recoveryExe }
+                Restore-InterruptedRecovery
+                [IO.File]::Replace($staged, $recoveryExe, $recoveryBackup)
+                Assert-FileHash $recoveryBackup $installedRecoveryHash
+            } finally { [IO.File]::Delete($staged) }
+        } else {
+            Add-File $recoverySource $recoveryExe $release.recovery.sha256
+        }
         if (!$NoStart) {
             Start-Helper $exe
             if (!$ProfileRoot) { Start-Helper $recoveryExe }
         }
         $backup = Save-CommandUpdate $configPath $update
+        if ($recoveryBackup) {
+            try { [IO.File]::Delete($recoveryBackup) } catch { Write-Warning "Could not remove previous executable at $recoveryBackup. $($_.Exception.Message)" }
+        }
     }
     [pscustomobject]@{
         Executable = $exe; StartupShortcut = $login; VoiceShortcuts = $configPath; ConfigChanged = $update.Changed; Backup = $backup
@@ -184,7 +210,16 @@ try {
             if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
         }
         if ($started.ContainsKey($recoveryExe)) { Restore-InterruptedRecovery }
+        if ($recoveryBackup -and [IO.File]::Exists($recoveryBackup)) {
+            if ([IO.File]::Exists($recoveryExe)) {
+                Assert-FileHash $recoveryExe $release.recovery.sha256
+                [IO.File]::Replace($recoveryBackup, $recoveryExe, [System.Management.Automation.Language.NullString]::Value)
+            } else {
+                [IO.File]::Move($recoveryBackup, $recoveryExe)
+            }
+        }
         foreach ($path in $created) { [IO.File]::Delete($path) }
+        foreach ($target in $stopped) { Start-Helper $target }
     }
     throw
 } finally {

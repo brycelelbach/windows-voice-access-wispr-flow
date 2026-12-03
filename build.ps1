@@ -20,7 +20,7 @@ try {
         $sourceDirectory = Join-Path $PSScriptRoot 'src\recovery'
         $sources = 'ShortcutRecovery.cs', 'RejectionMonitor.cs', 'MicrophoneIdentity.cs' |
             ForEach-Object { Join-Path $sourceDirectory $_ }
-        $references = @('/r:System.Web.Extensions.dll')
+        $references = @('/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll')
     } else {
         $version = [version]$release.version
         [IO.File]::WriteAllLines($versionSource, @(

@@ -5,6 +5,7 @@ using System.Media;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
 using Microsoft.Win32;
 
 internal static class ShortcutRecovery
@@ -26,9 +27,84 @@ internal static class ShortcutRecovery
     private static long lastAttempt = -60000;
     private static string result;
     private static bool intentReady;
+    private const int NoticeLifetimeMs = 30000;
+    private static readonly long[] lastNotice = { -NoticeLifetimeMs, -NoticeLifetimeMs };
+    private static readonly bool[] noticeActive = new bool[2];
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyIconData
+    {
+        public int Size;
+        public IntPtr Window;
+        public uint Id, Flags, CallbackMessage;
+        public IntPtr Icon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tip;
+        public uint State, StateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Info;
+        public uint TimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Title;
+        public uint InfoFlags;
+        public Guid Guid;
+        public IntPtr BalloonIcon;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool Shell_NotifyIcon(uint message, ref NotifyIconData data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadIcon(IntPtr instance, IntPtr resource);
+
+    private static void QueueStallNotice(bool begin, int pid)
+    {
+        int slot = begin ? 0 : 1;
+        lock (SignalLock)
+        {
+            long now = Clock.ElapsedMilliseconds;
+            if (testing || stopping || noticeActive[slot] || now - lastNotice[slot] < NoticeLifetimeMs) return;
+            lastNotice[slot] = now;
+            noticeActive[slot] = true;
+        }
+        ThreadPool.QueueUserWorkItem(delegate {
+            try { ShowStallNotice(begin, pid); }
+            catch (Exception) { Note("Stalled shortcut notification unavailable"); }
+            finally { lock (SignalLock) { noticeActive[slot] = false; } }
+        });
+    }
+
+    private static void ShowStallNotice(bool begin, int pid)
+    {
+        string direction = begin ? "begin" : "end";
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(VoiceKey))
+            if (key == null || !Enabled(key, direction) || !SameSession(pid)) return;
+
+        // The Shell displays the notice. Its owner is a hidden window with no input focus.
+        using (var owner = new Control { Visible = false })
+        using (var lifetime = new System.Windows.Forms.Timer { Interval = NoticeLifetimeMs })
+        {
+            var icon = new NotifyIconData {
+                Size = Marshal.SizeOf(typeof(NotifyIconData)), Window = owner.Handle, Id = 1,
+                Flags = 0x02 | 0x04, // NIF_ICON | NIF_TIP
+                Icon = LoadIcon(IntPtr.Zero, new IntPtr(32516)), // IDI_INFORMATION (shared)
+                Tip = "Voice Access shortcut recovery"
+            };
+            if (!Shell_NotifyIcon(0, ref icon)) { Note("Stalled shortcut notification unavailable"); return; }
+            try
+            {
+                icon.Flags = 0x10; // NIF_INFO
+                icon.InfoFlags = 0x01 | 0x10; // NIIF_INFO | NIIF_NOSOUND
+                icon.Title = "Voice Access shortcut stalled";
+                icon.Info = "Say \u201chide numbers,\u201d pause, then say \u201c" + direction + " dictation.\u201d";
+                if (!Shell_NotifyIcon(1, ref icon)) { Note("Stalled shortcut notification unavailable"); return; }
+                Note(begin ? "Stalled begin shortcut notification sent" : "Stalled end shortcut notification sent");
+                lifetime.Tick += delegate { Application.ExitThread(); };
+                lifetime.Start();
+                Application.Run();
+            }
+            finally { Shell_NotifyIcon(2, ref icon); } // NIM_DELETE
+        }
+    }
 
     private static bool SameSession(int pid)
     {
@@ -91,6 +167,11 @@ internal static class ShortcutRecovery
 
     private static void NativeEvent(string label, int pid)
     {
+        if (label == "stalled-begin" || label == "stalled-end")
+        {
+            QueueStallNotice(label == "stalled-begin", pid);
+            return;
+        }
         lock (SignalLock)
         {
             // If intent lookup itself is down there may be no parsed phrase to match.

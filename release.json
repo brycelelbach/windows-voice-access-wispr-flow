@@ -4,8 +4,12 @@
   "peTimestamp": 1795537737,
   "moduleVersionId": "d35e0401-26a6-46d3-be19-ebd3ea59127b",
   "recovery": {
-    "sha256": "bc1964635965301719cc809e4ccd4363c757e95bd68a5dfada84b026ebdf943e",
-    "peTimestamp": 1796331769,
-    "moduleVersionId": "f25456bc-54d1-4a24-a2f3-5a12900e3b3b"
+    "sha256": "ecd48d8672c443b49d8fc01db46eeaaa08ada78253a0f64bb0ff371f32279233",
+    "previousSha256": [
+      "bc1964635965301719cc809e4ccd4363c757e95bd68a5dfada84b026ebdf943e",
+      "3a894107bde5a3cd36dd9f83261b2d8f9627e914741b6ccf4876c76ba4c9a02b"
+    ],
+    "peTimestamp": 1796335200,
+    "moduleVersionId": "25c64208-e875-4572-86e8-7edef2e02b0d"
   }
 }
