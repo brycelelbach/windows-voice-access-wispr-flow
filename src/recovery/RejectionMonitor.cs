@@ -373,7 +373,8 @@ internal sealed class RejectionMonitor
         catch (System.ComponentModel.Win32Exception) { return false; }
     }
 
-    private static bool Listen(Action<string, int> onRejected, Action<int> onAttached, Func<bool> stopping, Action<string, int> onDiagnostic)
+    private static bool Listen(Action<string, int> onRejected, Action<int> onAttached, Func<bool> stopping,
+        Action<string, int> onDiagnostic, Action<int, string> onTrace)
     {
         // DBWIN has just one consumer per desktop session. Never signal or read objects
         // owned by an existing diagnostic tool. CreateNew fails when the section exists.
@@ -390,6 +391,9 @@ internal sealed class RejectionMonitor
                 byte[] bytes = new byte[4092];
                 int pid = 0;
                 bool attached = false;
+                var trace = onTrace == null ? null : new ShortcutTrace();
+                Action<string> emit = delegate(string safeEvent) { onTrace(pid, safeEvent); };
+                long nextHeartbeat = 0, frames = 0;
                 long nextPidCheck = 0;
                 ready.Set();
                 while (!stopping())
@@ -402,12 +406,27 @@ internal sealed class RejectionMonitor
                         int current = ToolbarPid();
                         if (current != pid)
                         {
+                            if (trace != null && pid != 0) emit("channel.detached");
                             matcher.Reset();
                             attached = false;
                             pid = current > 0 && IsVoiceAccess(current) ? current : 0;
+                            if (trace != null && pid != 0)
+                            {
+                                trace.Reset();
+                                frames = 0;
+                                nextHeartbeat = now + 60000;
+                                emit("channel.attached");
+                            }
                         }
+                        if (trace != null && pid != 0) trace.Observe(null, now, emit);
                     }
                     if (pid == 0) return true;
+                    if (trace != null && now >= nextHeartbeat)
+                    {
+                        emit("channel.heartbeat frames=" + frames.ToString(CultureInfo.InvariantCulture));
+                        frames = 0;
+                        nextHeartbeat = now + 60000;
+                    }
                     if (!received) continue;
                     int source = view.ReadInt32(0);
                     if (source != pid) { ready.Set(); continue; }
@@ -418,6 +437,21 @@ internal sealed class RejectionMonitor
                     Array.Clear(bytes, 0, bytes.Length);
                     string diagnostic;
                     string direction = matcher.Observe(message, now, onDiagnostic != null, out diagnostic);
+                    if (trace != null)
+                    {
+                        ++frames;
+                        if (!attached) emit("channel.first-frame");
+                        try { trace.Observe(message, now, emit); }
+                        catch (Exception)
+                        {
+                            // A new diagnostic format must not interrupt shortcut recovery.
+                            emit("trace.classification-error");
+                            trace.Reset();
+                        }
+                        // Matcher outputs are fixed status names and parsed integers.
+                        if (diagnostic != null) emit("matcher." + diagnostic);
+                        if (direction != null) emit("matcher.rejected-" + direction);
+                    }
                     // This callback is reserved for short status updates, after the
                     // writer's buffer has been released. Recovery runs separately.
                     if (diagnostic != null && ToolbarPid() == pid) onDiagnostic(diagnostic, pid);
@@ -438,19 +472,25 @@ internal sealed class RejectionMonitor
         }
     }
 
-    public static void Run(Action<string, int> onRejected, Action<int> onAttached, Func<bool> stopping, Action<string, int> onDiagnostic = null)
+    public static void Run(Action<string, int> onRejected, Action<int> onAttached, Func<bool> stopping,
+        Action<string, int> onDiagnostic = null, Action<int, string> onTrace = null)
     {
         int retryMs = 1000;
+        string previousWait = null;
         while (!stopping())
         {
             bool available = true;
-            if (ToolbarPid() > 0)
+            int current = ToolbarPid();
+            if (current > 0)
             {
-                try { available = Listen(onRejected, onAttached, stopping, onDiagnostic); }
+                try { available = Listen(onRejected, onAttached, stopping, onDiagnostic, onTrace); }
                 catch (IOException) { available = false; }
                 catch (UnauthorizedAccessException) { available = false; }
                 catch (WaitHandleCannotBeOpenedException) { available = false; }
             }
+            string waiting = !available ? "channel.unavailable" : current == 0 ? "channel.waiting-for-voice-access" : null;
+            if (onTrace != null && waiting != null && waiting != previousWait) onTrace(current, waiting);
+            previousWait = waiting;
             retryMs = available ? 1000 : Math.Min(15000, retryMs * 2);
             for (int ms = 0; ms < retryMs && !stopping(); ms += 250) Thread.Sleep(250);
         }

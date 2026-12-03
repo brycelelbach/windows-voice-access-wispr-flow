@@ -25,8 +25,13 @@ function Set-FixtureIdentity([string]$Code, [string]$Production, [string]$Substi
 
 try {
     $monitor = Join-Path $src 'RejectionMonitor.cs'
+    $trace = Join-Path $src 'ShortcutTrace.cs'
+    $traceLog = Join-Path $src 'ShortcutTraceLog.cs'
+    Build-And-Run 'ShortcutTraceTests' @($trace, (Join-Path $PSScriptRoot 'recovery\ShortcutTraceTests.cs'))
+    Build-And-Run 'ShortcutTraceLogTests' @($traceLog, (Join-Path $PSScriptRoot 'recovery\ShortcutTraceLogTests.cs'))
     Build-And-Run 'MatcherTests' @(
         $monitor
+        $trace
         (Join-Path $src 'MicrophoneIdentity.cs')
         (Join-Path $PSScriptRoot 'recovery\MatcherTests.cs')
     )
@@ -41,7 +46,7 @@ try {
     $code = Set-FixtureIdentity $code '"VoiceAccess"' ('"' + $fixture + '"')
     $isolated = Join-Path $build.FullName 'IsolatedRejectionMonitor.cs'
     [IO.File]::WriteAllText($isolated, $code)
-    Build-And-Run $fixture @($isolated, (Join-Path $PSScriptRoot 'recovery\DebugChannelTests.cs'))
+    Build-And-Run $fixture @($isolated, $trace, $traceLog, (Join-Path $PSScriptRoot 'recovery\DebugChannelTests.cs'))
 }
 finally {
     if ($build.Parent.FullName -ine $tempRoot -or $build.Name -cne $fixture) {
